@@ -2,13 +2,15 @@
 pingpoint.py
 
 Command-line tool that reports the host's public IPv4 and IPv6 addresses
-along with ISP, ASN and geolocation details.
+along with ISP, ASN and geolocation details, with support for exporting
+diagnostic logs to .txt, .csv, or .json files.
 
 How it works:
-    1. ipify (api.ipify.org / api6.ipify.org) returns the public IP. The
+1. ipify (api.ipify.org / api6.ipify.org) returns the public IP. The
        IPv4 and IPv6 endpoints are separate, so each is queried on its own.
-    2. ipapi.co returns ISP, ASN and location data for one of those IPs.
-    3. The results are printed as a report. The user can refresh or quit.
+2. ipapi.co returns ISP, ASN and location data for one of those IPs.
+3. The results are printed as a report. The user can export the report
+   (.txt, .csv, .json), refresh, or quit.
 
 Requirements:
     Python 3.8+ and the "requests" package (pip install requests).
@@ -17,9 +19,11 @@ Requirements:
 
 Usage:
     python pingpoint.py
-
 """
 
+import csv
+import json
+import os
 import sys
 from datetime import datetime
 
@@ -95,66 +99,142 @@ def get_ip_metadata(ip_address):
     return data
 
 
-def display_report(ipv4, ipv6, meta):
+def format_report(ipv4, ipv6, meta, timestamp):
     """
-    Print the diagnostic report to the terminal.
-
-    ipv4, ipv6: strings from get_public_ip() (an IP or an error message).
-    meta:       dict from get_ip_metadata().
-
-    To add a new field to the report, read it from `meta` in the else
-    branch below and print it with the same format. Available keys are
-    listed at https://ipapi.co/api/#complete-location5
+    Build the formatted diagnostic report string so both the terminal
+    display and .txt file export use the exact same layout.
     """
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     border = "=" * 62
-
-    print(f"\n{border}")
-    print("  NETWORK TECHNICIAN IP DIAGNOSTIC REPORT")
-    print(f"  Generated: {timestamp}")
-    print(border)
-    print(f"  {'Public IPv4 Address':<24}: {ipv4}")
-    print(f"  {'Public IPv6 Address':<24}: {ipv6}")
-    print("-" * 62)
+    lines = [
+        border,
+        "  NETWORK TECHNICIAN IP DIAGNOSTIC REPORT",
+        f"  Generated: {timestamp}",
+        border,
+        f"  {'Public IPv4 Address':<24}: {ipv4}",
+        f"  {'Public IPv6 Address':<24}: {ipv6}",
+        "-" * 62,
+    ]
 
     if "error" in meta:
-        print(f"  {'Network Metadata':<24}: {meta['error']}")
+        lines.append(f"  {'Network Metadata':<24}: {meta['error']}")
     else:
-        # .get() with "N/A" so a missing field doesn't crash the report
         country = f"{meta.get('country_name', 'N/A')} ({meta.get('country_code', 'N/A')})"
         coords = f"{meta.get('latitude', 'N/A')}, {meta.get('longitude', 'N/A')}"
         location = f"{meta.get('city', 'N/A')}, {meta.get('region', 'N/A')}"
 
-        print(f"  {'ISP / Organization':<24}: {meta.get('org', 'N/A')}")
-        print(f"  {'ASN':<24}: {meta.get('asn', 'N/A')}")
-        print(f"  {'City / Region':<24}: {location}")
-        print(f"  {'Country':<24}: {country}")
-        print(f"  {'Coordinates (Lat, Lon)':<24}: {coords}")
-        print(f"  {'Timezone':<24}: {meta.get('timezone', 'N/A')}")
+        lines.extend([
+            f"  {'ISP / Organization':<24}: {meta.get('org', 'N/A')}",
+            f"  {'ASN':<24}: {meta.get('asn', 'N/A')}",
+            f"  {'City / Region':<24}: {location}",
+            f"  {'Country':<24}: {country}",
+            f"  {'Coordinates (Lat, Lon)':<24}: {coords}",
+            f"  {'Timezone':<24}: {meta.get('timezone', 'N/A')}",
+        ])
 
-    print(f"{border}\n")
+    lines.append(border)
+    return "\n".join(lines)
+
+
+def display_report(report_text):
+    """
+    Print the formatted diagnostic report to the terminal.
+    """
+    print(f"\n{report_text}\n")
+
+
+def export_report(ipv4, ipv6, meta, timestamp, report_text):
+    """
+    Prompt the technician for a file format (.txt, .csv, or .json) and
+    save the current diagnostic snapshot to disk.
+    """
+    print("\nSelect export format:")
+    print("  [1] Plain Text (.txt)  - Human-readable report")
+    print("  [2] CSV Log (.csv)     - Appends row for spreadsheet tracking")
+    print("  [3] JSON Data (.json)  - Structured log for automation/APIs")
+
+    fmt_choice = input("Enter choice (1/2/3) or press Enter to cancel: ").strip()
+    if fmt_choice not in {"1", "2", "3"}:
+        print("Export cancelled.\n")
+        return
+
+    file_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # Build a normalized dictionary for CSV and JSON exports
+    record = {
+        "timestamp": timestamp,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "isp": meta.get("org", "N/A") if "error" not in meta else meta["error"],
+        "asn": meta.get("asn", "N/A") if "error" not in meta else "N/A",
+        "city": meta.get("city", "N/A") if "error" not in meta else "N/A",
+        "region": meta.get("region", "N/A") if "error" not in meta else "N/A",
+        "country": meta.get("country_name", "N/A") if "error" not in meta else "N/A",
+        "country_code": meta.get("country_code", "N/A") if "error" not in meta else "N/A",
+        "latitude": meta.get("latitude", "N/A") if "error" not in meta else "N/A",
+        "longitude": meta.get("longitude", "N/A") if "error" not in meta else "N/A",
+        "timezone": meta.get("timezone", "N/A") if "error" not in meta else "N/A",
+    }
+
+    try:
+        if fmt_choice == "1":
+            filename = f"pingpoint_report_{file_stamp}.txt"
+            with open(filename, "w", encoding="utf-8") as file:
+                file.write(report_text + "\n")
+
+        elif fmt_choice == "2":
+            # Uses a consistent log filename so repeated exports append rows
+            filename = "pingpoint_troubleshooting_log.csv"
+            file_exists = os.path.isfile(filename)
+            with open(filename, "a", newline="", encoding="utf-8") as file:
+                writer = csv.DictWriter(file, fieldnames=record.keys())
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(record)
+
+        elif fmt_choice == "3":
+            filename = f"pingpoint_report_{file_stamp}.json"
+            with open(filename, "w", encoding="utf-8") as file:
+                json.dump(record, file, indent=4)
+
+        print(f"Successfully exported log to: {os.path.abspath(filename)}\n")
+    except OSError as err:
+        print(f"Failed to export file: {err}\n")
 
 
 def main():
     """
     Run the tool: fetch IPs, look up metadata, print the report, then
-    ask whether to refresh or quit. Loops until the user quits.
+    ask whether to export, refresh, or quit. Loops until the user quits.
     """
     print("Initializing IPv4/IPv6 Diagnostic Tool...")
 
     while True:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ipv4 = get_public_ip(IPV4_ENDPOINT, "IPv4")
         ipv6 = get_public_ip(IPV6_ENDPOINT, "IPv6")
 
         # Metadata is looked up for one IP only. IPv4 is preferred; IPv6 is
         # the fallback when IPv4 failed (a failed result contains a space).
         target_ip = ipv4 if " " not in ipv4 else ipv6
-        display_report(ipv4, ipv6, get_ip_metadata(target_ip))
+        meta = get_ip_metadata(target_ip)
 
-        choice = input("Press [R] to refresh diagnostics or [Q] to quit: ").strip().lower()
-        if choice != "r":
-            print("Exiting IP Diagnostic Tool.")
-            sys.exit(0)
+        report_text = format_report(ipv4, ipv6, meta, timestamp)
+        display_report(report_text)
+
+        while True:
+            choice = input(
+                "Press [E] to export log, [R] to refresh, or [Q] to quit: "
+            ).strip().lower()
+
+            if choice == "e":
+                export_report(ipv4, ipv6, meta, timestamp, report_text)
+            elif choice == "r":
+                break
+            elif choice == "q":
+                print("Exiting IP Diagnostic Tool.")
+                sys.exit(0)
+            else:
+                print("Invalid option. Please enter E, R, or Q.")
 
 
 if __name__ == "__main__":
