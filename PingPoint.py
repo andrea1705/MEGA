@@ -2,25 +2,27 @@
 pingpoint.py
 
 Command-line tool that reports the host's public IPv4 and IPv6 addresses
-along with ISP, ASN and geolocation details, with support for exporting
-diagnostic logs to .txt, .csv, or .json files.
+along with ISP, ASN and geolocation details, with support for CLI flags
+(--json, --ipv4-only, --ipv6-only) and exporting diagnostic logs.
 
 How it works:
-1. ipify (api.ipify.org / api6.ipify.org) returns the public IP. The
-       IPv4 and IPv6 endpoints are separate, so each is queried on its own.
-2. ipapi.co returns ISP, ASN and location data for one of those IPs.
-3. The results are printed as a report. The user can export the report
-   (.txt, .csv, .json), refresh, or quit.
+1. Parses optional CLI flags using Python's built-in argparse module.
+2. ipify (api.ipify.org / api6.ipify.org) returns the requested public IP(s).
+3. ipapi.co returns ISP, ASN and location data for the detected IP.
+4. Outputs either raw JSON (and exits) or an interactive terminal report
+   where the technician can export (.txt, .csv, .json), refresh, or quit.
 
 Requirements:
     Python 3.8+ and the "requests" package (pip install requests).
-    No API keys are needed, but ipapi.co limits free usage, so repeated
-    refreshes may eventually return a rate-limit error.
 
 Usage:
     python pingpoint.py
+    python pingpoint.py --json
+    python pingpoint.py --ipv4-only
+    python pingpoint.py --ipv6-only --json
 """
 
+import argparse
 import csv
 import json
 import os
@@ -42,30 +44,52 @@ GEO_BASE_URL = "https://ipapi.co"
 REQUEST_TIMEOUT = 5
 
 
+def parse_args():
+    """
+    Parse command-line flags for customizing output format and IP protocol scope.
+    """
+    parser = argparse.ArgumentParser(
+        description="Pingpoint: IPv4/IPv6 Network Technician Diagnostic Tool"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output results as raw JSON to stdout and exit (ideal for scripting).",
+    )
+
+    # Prevent passing both --ipv4-only and --ipv6-only at the same time
+    protocol_group = parser.add_mutually_exclusive_group()
+    protocol_group.add_argument(
+        "--ipv4-only",
+        action="store_true",
+        help="Query and display only the public IPv4 address.",
+    )
+    protocol_group.add_argument(
+        "--ipv6-only",
+        action="store_true",
+        help="Query and display only the public IPv6 address.",
+    )
+
+    return parser.parse_args()
+
+
 def get_public_ip(endpoint, ip_version):
     """
     Query an ipify endpoint and return the public IP as a string.
 
-    endpoint:   URL to query (IPV4_ENDPOINT or IPV6_ENDPOINT).
-    ip_version: "IPv4" or "IPv6", used only in the error messages.
-
     This function never raises. On failure it returns a human-readable
     message instead of an IP, and the rest of the program treats any
-    string containing a space as "not a valid IP". If you change these
-    messages, keep that in mind (see main() and get_ip_metadata()).
+    string containing a space as "not a valid IP".
     """
     try:
         response = requests.get(endpoint, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         return response.json().get("ip", "Unavailable")
     except requests.exceptions.ConnectionError:
-        # Usually means the network has no route for this IP version,
-        # most often because the ISP or router doesn't support IPv6.
         return f"Not Detected (No {ip_version} route)"
     except requests.exceptions.Timeout:
         return f"Timeout ({ip_version} request exceeded {REQUEST_TIMEOUT}s)"
     except requests.exceptions.RequestException as err:
-        # Catch-all for anything else (bad status code, invalid JSON, etc.)
         return f"Error ({err})"
 
 
@@ -73,16 +97,12 @@ def get_ip_metadata(ip_address):
     """
     Look up ISP, ASN and geolocation data for an IP using ipapi.co.
 
-    Returns the parsed JSON dict on success. On any failure it returns
-    {"error": "<message>"}, so callers only need to check for the
-    "error" key.
+    Returns the parsed JSON dict on success, or {"error": "<message>"} on failure.
     """
-    # A space means get_public_ip() returned an error message, not an IP.
     if not ip_address or " " in ip_address:
         return {"error": "Valid IP required for metadata lookup."}
 
     url = f"{GEO_BASE_URL}/{ip_address}/json/"
-    # ipapi.co may reject requests that have no User-Agent.
     headers = {"User-Agent": "DEVASC-NetTech-IP-Tool/1.0"}
 
     try:
@@ -92,17 +112,36 @@ def get_ip_metadata(ip_address):
     except requests.exceptions.RequestException as err:
         return {"error": f"Metadata fetch failed: {err}"}
 
-    # ipapi.co can return HTTP 200 with {"error": true, "reason": "..."}
-    # (for example when the rate limit is hit), so check the body as well.
     if data.get("error"):
         return {"error": data.get("reason", "API returned an error.")}
     return data
 
 
-def format_report(ipv4, ipv6, meta, timestamp):
+def build_record(ipv4, ipv6, meta, timestamp):
     """
-    Build the formatted diagnostic report string so both the terminal
-    display and .txt file export use the exact same layout.
+    Build a normalized dictionary of diagnostic fields used by --json,
+    CSV export, and JSON file export.
+    """
+    has_error = "error" in meta
+    return {
+        "timestamp": timestamp,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "isp": meta["error"] if has_error else meta.get("org", "N/A"),
+        "asn": "N/A" if has_error else meta.get("asn", "N/A"),
+        "city": "N/A" if has_error else meta.get("city", "N/A"),
+        "region": "N/A" if has_error else meta.get("region", "N/A"),
+        "country": "N/A" if has_error else meta.get("country_name", "N/A"),
+        "country_code": "N/A" if has_error else meta.get("country_code", "N/A"),
+        "latitude": "N/A" if has_error else meta.get("latitude", "N/A"),
+        "longitude": "N/A" if has_error else meta.get("longitude", "N/A"),
+        "timezone": "N/A" if has_error else meta.get("timezone", "N/A"),
+    }
+
+
+def format_report(ipv4, ipv6, meta, timestamp, mode="dual"):
+    """
+    Build the formatted diagnostic report string for terminal display and .txt export.
     """
     border = "=" * 62
     lines = [
@@ -110,10 +149,14 @@ def format_report(ipv4, ipv6, meta, timestamp):
         "  NETWORK TECHNICIAN IP DIAGNOSTIC REPORT",
         f"  Generated: {timestamp}",
         border,
-        f"  {'Public IPv4 Address':<24}: {ipv4}",
-        f"  {'Public IPv6 Address':<24}: {ipv6}",
-        "-" * 62,
     ]
+
+    if mode in ("dual", "ipv4"):
+        lines.append(f"  {'Public IPv4 Address':<24}: {ipv4}")
+    if mode in ("dual", "ipv6"):
+        lines.append(f"  {'Public IPv6 Address':<24}: {ipv6}")
+
+    lines.append("-" * 62)
 
     if "error" in meta:
         lines.append(f"  {'Network Metadata':<24}: {meta['error']}")
@@ -142,7 +185,7 @@ def display_report(report_text):
     print(f"\n{report_text}\n")
 
 
-def export_report(ipv4, ipv6, meta, timestamp, report_text):
+def export_report(record, report_text):
     """
     Prompt the technician for a file format (.txt, .csv, or .json) and
     save the current diagnostic snapshot to disk.
@@ -159,22 +202,6 @@ def export_report(ipv4, ipv6, meta, timestamp, report_text):
 
     file_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    # Build a normalized dictionary for CSV and JSON exports
-    record = {
-        "timestamp": timestamp,
-        "ipv4": ipv4,
-        "ipv6": ipv6,
-        "isp": meta.get("org", "N/A") if "error" not in meta else meta["error"],
-        "asn": meta.get("asn", "N/A") if "error" not in meta else "N/A",
-        "city": meta.get("city", "N/A") if "error" not in meta else "N/A",
-        "region": meta.get("region", "N/A") if "error" not in meta else "N/A",
-        "country": meta.get("country_name", "N/A") if "error" not in meta else "N/A",
-        "country_code": meta.get("country_code", "N/A") if "error" not in meta else "N/A",
-        "latitude": meta.get("latitude", "N/A") if "error" not in meta else "N/A",
-        "longitude": meta.get("longitude", "N/A") if "error" not in meta else "N/A",
-        "timezone": meta.get("timezone", "N/A") if "error" not in meta else "N/A",
-    }
-
     try:
         if fmt_choice == "1":
             filename = f"pingpoint_report_{file_stamp}.txt"
@@ -182,7 +209,6 @@ def export_report(ipv4, ipv6, meta, timestamp, report_text):
                 file.write(report_text + "\n")
 
         elif fmt_choice == "2":
-            # Uses a consistent log filename so repeated exports append rows
             filename = "pingpoint_troubleshooting_log.csv"
             file_exists = os.path.isfile(filename)
             with open(filename, "a", newline="", encoding="utf-8") as file:
@@ -203,22 +229,50 @@ def export_report(ipv4, ipv6, meta, timestamp, report_text):
 
 def main():
     """
-    Run the tool: fetch IPs, look up metadata, print the report, then
-    ask whether to export, refresh, or quit. Loops until the user quits.
+    Run the tool using any provided CLI flags.
     """
-    print("Initializing IPv4/IPv6 Diagnostic Tool...")
+    args = parse_args()
+
+    if args.ipv4_only:
+        mode = "ipv4"
+    elif args.ipv6_only:
+        mode = "ipv6"
+    else:
+        mode = "dual"
+
+    # Suppress startup banner when --json is used so stdout remains valid JSON
+    if not args.json:
+        print("Initializing IPv4/IPv6 Diagnostic Tool...")
 
     while True:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ipv4 = get_public_ip(IPV4_ENDPOINT, "IPv4")
-        ipv6 = get_public_ip(IPV6_ENDPOINT, "IPv6")
 
-        # Metadata is looked up for one IP only. IPv4 is preferred; IPv6 is
-        # the fallback when IPv4 failed (a failed result contains a space).
-        target_ip = ipv4 if " " not in ipv4 else ipv6
+        ipv4 = (
+            get_public_ip(IPV4_ENDPOINT, "IPv4")
+            if mode in ("dual", "ipv4")
+            else "Skipped (--ipv6-only)"
+        )
+        ipv6 = (
+            get_public_ip(IPV6_ENDPOINT, "IPv6")
+            if mode in ("dual", "ipv6")
+            else "Skipped (--ipv4-only)"
+        )
+
+        # Select target IP for geolocation/ISP lookup based on active mode
+        if mode == "ipv6":
+            target_ip = ipv6
+        else:
+            target_ip = ipv4 if " " not in ipv4 else ipv6
+
         meta = get_ip_metadata(target_ip)
+        record = build_record(ipv4, ipv6, meta, timestamp)
 
-        report_text = format_report(ipv4, ipv6, meta, timestamp)
+        # --json outputs clean JSON directly to stdout and exits immediately
+        if args.json:
+            print(json.dumps(record, indent=4))
+            sys.exit(0)
+
+        report_text = format_report(ipv4, ipv6, meta, timestamp, mode=mode)
         display_report(report_text)
 
         while True:
@@ -227,7 +281,7 @@ def main():
             ).strip().lower()
 
             if choice == "e":
-                export_report(ipv4, ipv6, meta, timestamp, report_text)
+                export_report(record, report_text)
             elif choice == "r":
                 break
             elif choice == "q":
